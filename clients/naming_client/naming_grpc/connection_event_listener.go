@@ -148,6 +148,7 @@ func (c *ConnectionEventListener) SubscriberOnDisconnect() {
 		if entry, ok := c.subscribes.Get(key); ok {
 			if redoEntry, ok := entry.(*subscriberRedoEntry); ok {
 				redoEntry.registered.Store(false)
+				redoEntry.previouslyRegistered = false
 			}
 		}
 	}
@@ -192,7 +193,7 @@ func (c *ConnectionEventListener) redoAction(key string) subscriberRedoAction {
 	if redoEntry.expectedRegistered.Load() {
 		return subscribeRegister
 	}
-	if redoEntry.registered.Load() {
+	if redoEntry.registered.Load() || redoEntry.previouslyRegistered {
 		return subscribeUnregister
 	}
 	return subscribeClear
@@ -283,6 +284,8 @@ func (c *ConnectionEventListener) RemoveInstanceForRedo(serviceName, groupName s
 // after a successful subscribe response.
 type subscriberRedoEntry struct {
 	registered atomic.Bool
+	// previouslyRegistered preserves same-connection cancel retries without confirming a new subscribe; guarded by subscribesMu.
+	previouslyRegistered bool
 	// expectedRegistered records the current intent for this entry: true when
 	// the latest request was a subscribe, false when an unsubscribe is in
 	// flight. It aligns with the Java SDK SubscriberRedoData.expectedRegistered,
@@ -296,16 +299,12 @@ func (c *ConnectionEventListener) CacheSubscriberForRedo(fullServiceName, cluste
 	key := util.GetServiceCacheKey(fullServiceName, clusters)
 	c.subscribesMu.Lock()
 	defer c.subscribesMu.Unlock()
-	// The Java SDK replaces the redo entry on every subscribe; the Go SDK reuses
-	// it, so a new subscription must take the intent back explicitly, otherwise
-	// a delayed unsubscribe response would remove its redo entry.
+	redoEntry := &subscriberRedoEntry{}
 	if entry, ok := c.subscribes.Get(key); ok {
-		if redoEntry, ok := entry.(*subscriberRedoEntry); ok {
-			redoEntry.expectedRegistered.Store(true)
-			return
+		if previousEntry, ok := entry.(*subscriberRedoEntry); ok {
+			redoEntry.previouslyRegistered = previousEntry.registered.Load() || previousEntry.previouslyRegistered
 		}
 	}
-	redoEntry := &subscriberRedoEntry{}
 	redoEntry.expectedRegistered.Store(true)
 	c.subscribes.Set(key, redoEntry)
 }
