@@ -1,15 +1,17 @@
 package naming_grpc
 
 import (
+	"testing"
+
 	"github.com/golang/mock/gomock"
 	"github.com/nacos-group/nacos-sdk-go/v2/clients/naming_client/naming_proxy"
 	"github.com/nacos-group/nacos-sdk-go/v2/util"
 	"github.com/stretchr/testify/assert"
-	"testing"
 )
 
 func TestSubscriberRedoRegisteredState(t *testing.T) {
 	evListener := NewConnectionEventListener(nil)
+	t.Cleanup(evListener.Stop)
 	fullServiceName := util.GetGroupName("service-a", "group-a")
 	key := util.GetServiceCacheKey(fullServiceName, "")
 
@@ -20,9 +22,8 @@ func TestSubscriberRedoRegisteredState(t *testing.T) {
 	evListener.SubscriberRegistered(fullServiceName, "", evListener.ConnectionEpoch())
 	assert.True(t, evListener.IsSubscriberRegistered(key))
 
-	// re-caching a confirmed subscription must not lose the confirmed state
 	evListener.CacheSubscriberForRedo(fullServiceName, "")
-	assert.True(t, evListener.IsSubscriberRegistered(key))
+	assert.False(t, evListener.IsSubscriberRegistered(key), "a new subscription must not borrow the old confirmation")
 
 	// a removal that no unsubscribe asked for must not drop a subscribed entry
 	evListener.RemoveSubscriberForRedo(fullServiceName, "")
@@ -52,6 +53,7 @@ func TestSubscriberRedoRegisteredState(t *testing.T) {
 // reads keep retrying it.
 func TestSubscriberRedoOnDisconnect(t *testing.T) {
 	evListener := NewConnectionEventListener(nil)
+	t.Cleanup(evListener.Stop)
 	fullServiceName := util.GetGroupName("service-a", "group-a")
 	key := util.GetServiceCacheKey(fullServiceName, "")
 

@@ -359,20 +359,36 @@ func TestNamingClient_CacheRefillRestoresSubscriptionIntent(t *testing.T) {
 					require.Equal(t, initial+1, s.count(), "refilled cache must not bypass the newer subscription intent")
 					s.cancelOnce.Do(func() { close(s.releaseCancel) })
 					require.NoError(t, subscriptionCacheWait(t, cancelDone))
-					require.True(t, client.serviceProxy.IsSubscribed("cache-service", "DEFAULT_GROUP", ""), "old response must not remove the newer subscription")
+					require.Equal(t, !fail, client.serviceProxy.IsSubscribed("cache-service", "DEFAULT_GROUP", ""), "only a successful new subscription may reuse cache")
 					if entry == "Subscribe" {
 						require.True(t, client.serviceInfoHolder.IsSubscribed("DEFAULT_GROUP@@cache-service", ""))
 					}
 					s.mu.Lock()
 					s.failSubscribe = false
 					s.mu.Unlock()
+					beforeRecovery := s.count()
+					require.NoError(t, callSubscriptionCacheEntry(t, client, entry, subscriptionCacheParam(s, newCalls)))
+					if fail {
+						require.Equal(t, beforeRecovery+1, s.count(), "the next public call must retry a rejected subscription without reconnecting")
+					} else {
+						require.Equal(t, beforeRecovery, s.count())
+					}
+					require.True(t, client.serviceProxy.IsSubscribed("cache-service", "DEFAULT_GROUP", ""))
+					recovered := s.count()
+					require.NoError(t, callSubscriptionCacheEntry(t, client, entry, subscriptionCacheParam(s, newCalls)))
+					require.Equal(t, recovered, s.count(), "stable recovery must reuse cache without another RPC")
+					p, _ := peer.FromContext(stream.Context())
+					for len(s.subscribePeers) > 0 {
+						require.Equal(t, p.Addr.String(), <-s.subscribePeers)
+					}
+					require.Empty(t, s.streams, "public recovery must not replace the connection")
 					require.NoError(t, s.redoContext.Err(), "redo barrier expired before restoring the subscription")
 					deadline, ok := s.redoContext.Deadline()
 					require.True(t, ok)
 					require.True(t, time.Now().Before(deadline))
 					s.redoOnce.Do(func() { close(s.releaseRedo) })
 					stream = s.reset(t, stream)
-					p, _ := peer.FromContext(stream.Context())
+					p, _ = peer.FromContext(stream.Context())
 					for subscriptionCacheWait(t, s.subscribePeers) != p.Addr.String() {
 					}
 					require.Eventually(t, func() bool {

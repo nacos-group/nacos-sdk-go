@@ -451,6 +451,75 @@ func TestNamingGrpcProxy_Unsubscribe_ReplayContinuesCancel(t *testing.T) {
 		"a successful unsubscribe must remove the redo entry")
 }
 
+func TestNamingGrpcProxy_RejectedResubscribeKeepsCancelRedo(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		initialSuccess  bool
+		disconnect      bool
+		transportError  bool
+		wantCancelCount int
+	}{
+		{name: "business", initialSuccess: true, wantCancelCount: 4},
+		{name: "RPC", initialSuccess: true, transportError: true, wantCancelCount: 4},
+		{name: "disconnected", initialSuccess: true, disconnect: true, wantCancelCount: 2},
+		{name: "never-confirmed", wantCancelCount: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var subscribes, cancels int
+			reject := true
+			proxy := newRedoSchedulerProxy(t, func(request rpc_request.IRequest) (rpc_response.IResponse, error) {
+				subscribeRequest := request.(*rpc_request.SubscribeServiceRequest)
+				if subscribeRequest.Subscribe {
+					subscribes++
+					if subscribes == 1 && test.initialSuccess {
+						return okSubscribeResponse(), nil
+					}
+				} else {
+					cancels++
+				}
+				if reject {
+					if test.transportError {
+						return nil, errors.New("connection is not established")
+					}
+					return &rpc_response.SubscribeServiceResponse{
+						Response: &rpc_response.Response{Success: false, ResultCode: 500, ErrorCode: 500},
+					}, nil
+				}
+				return okSubscribeResponse(), nil
+			})
+			redoDone := watchRedoRuns(proxy)
+			_, err := proxy.Subscribe("DEMO", "DEFAULT_GROUP", "")
+			assert.Equal(t, test.initialSuccess, err == nil)
+			assert.Error(t, proxy.Unsubscribe("DEMO", "DEFAULT_GROUP", ""))
+			for i := 0; i < 2; i++ {
+				_, err = proxy.Subscribe("DEMO", "DEFAULT_GROUP", "")
+				assert.Error(t, err)
+			}
+			key := util.GetServiceCacheKey("DEFAULT_GROUP@@DEMO", "")
+			assert.False(t, proxy.IsSubscribed("DEMO", "DEFAULT_GROUP", ""))
+			assert.False(t, proxy.eventListener.IsSubscriberRegistered(key))
+			entry, ok := proxy.eventListener.subscribes.Get(key)
+			assert.True(t, ok)
+			assert.True(t, entry.(*subscriberRedoEntry).expectedRegistered.Load())
+			assert.Error(t, proxy.Unsubscribe("DEMO", "DEFAULT_GROUP", ""))
+			assert.True(t, proxy.eventListener.IsSubscriberCached(key))
+			if test.disconnect {
+				proxy.eventListener.OnDisConnect()
+			}
+			proxy.eventListener.OnConnected()
+			waitRedoRuns(t, redoDone, 1)
+			assert.Equal(t, test.initialSuccess && !test.disconnect, proxy.eventListener.IsSubscriberCached(key),
+				"a rejected redo must retain cancellation of the old subscription only on its live connection")
+			reject = false
+			proxy.eventListener.OnConnected()
+			waitRedoRuns(t, redoDone, 1)
+			assert.Equal(t, 3, subscribes, "cancelled intent must never replay as subscribe")
+			assert.Equal(t, test.wantCancelCount, cancels)
+			assert.False(t, proxy.eventListener.IsSubscriberCached(key), "successful cancel redo must remove the entry")
+		})
+	}
+}
+
 func TestNamingGrpcProxy_UnsubscribeFailureDisablesCacheReuse(t *testing.T) {
 	for _, test := range []struct {
 		name     string
@@ -482,7 +551,11 @@ func TestNamingGrpcProxy_UnsubscribeFailureDisablesCacheReuse(t *testing.T) {
 			assert.Error(t, err)
 			proxy.eventListener.RemoveSubscriberForRedo("DEFAULT_GROUP@@DEMO", "")
 			assert.True(t, proxy.eventListener.IsSubscriberCached(key), "failed subscribe must retain the newer intent")
-			assert.True(t, proxy.eventListener.IsSubscriberRegistered(key), "failed subscribe must not clear an old confirmation")
+			assert.False(t, proxy.eventListener.IsSubscriberRegistered(key), "failed subscribe must remain unconfirmed")
+			assert.False(t, proxy.IsSubscribed("DEMO", "DEFAULT_GROUP", ""), "failed subscribe must not reuse cached data")
+			entry, ok := proxy.eventListener.subscribes.Get(key)
+			assert.True(t, ok)
+			assert.True(t, entry.(*subscriberRedoEntry).expectedRegistered.Load(), "failed subscribe must keep the newer intent")
 			proxy.eventListener.OnDisConnect()
 			assert.False(t, proxy.IsSubscribed("DEMO", "DEFAULT_GROUP", ""))
 			proxy.requestToServerFn = func(rpc_request.IRequest) (rpc_response.IResponse, error) {
