@@ -177,7 +177,15 @@ func (proxy *NamingGrpcProxy) QueryInstancesOfService(serviceName, groupName, cl
 }
 
 func (proxy *NamingGrpcProxy) IsSubscribed(serviceName, groupName string, clusters string) bool {
-	return proxy.eventListener.IsSubscriberRegistered(util.GetServiceCacheKey(util.GetGroupName(serviceName, groupName), clusters))
+	key := util.GetServiceCacheKey(util.GetGroupName(serviceName, groupName), clusters)
+	proxy.eventListener.subscribesMu.Lock()
+	defer proxy.eventListener.subscribesMu.Unlock()
+	entry, ok := proxy.eventListener.subscribes.Get(key)
+	if !ok {
+		return false
+	}
+	redoEntry, ok := entry.(*subscriberRedoEntry)
+	return ok && redoEntry.registered.Load() && redoEntry.expectedRegistered.Load()
 }
 
 // Subscribe ...
