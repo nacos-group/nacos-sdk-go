@@ -722,3 +722,59 @@ func TestDeliverySkipsDeleteForKeyWatcherNeverSaw(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	assert.Equal(t, int32(0), count.Load(), "DELETE for a key the watcher never saw ADD for must not fire")
 }
+
+// TestMultiWildcardPatternMatchesLikeServer pins the Java FuzzyGroupKeyPattern
+// semantics for patterns containing more than one '*': the server accepts
+// "order**" / "*or*der*" / "***" and evaluates them by removing EVERY '*'
+// (pattern.replace(ALL_PATTERN, "")). Regression for the local matcher
+// stripping a single '*' and thereby rejecting change pushes for keys the
+// initial sync had accepted, leaving the matched set stale until the next
+// full diff sync.
+func TestMultiWildcardPatternMatchesLikeServer(t *testing.T) {
+	for _, tc := range []struct {
+		dataIdPattern string
+		service       string
+		matches       bool
+	}{
+		{"order**", "order-service", true},  // prefix "order*" -> placeholder "order"
+		{"**order", "myorder", true},        // suffix "*order" -> placeholder "order"
+		{"*or*der*", "order-service", true}, // contains "*or*der*" -> placeholder "order"
+		{"***", "order-service", true},      // placeholder "" contains-matches everything
+		{"zzz**", "order-service", false},   // placeholder "zzz" does not prefix-match
+	} {
+		t.Run(tc.dataIdPattern, func(t *testing.T) {
+			pattern := "public>>DEFAULT_GROUP>>" + tc.dataIdPattern
+			key := "public@@DEFAULT_GROUP@@" + tc.service
+			holder := NewFuzzyWatchServiceListHolder("public")
+			holder.SetRequester(newFakeRequester())
+			sink := &eventSink{}
+			_, err := holder.RegisterWatcher(pattern, sink.cb, nil)
+			require.NoError(t, err)
+
+			if !tc.matches {
+				// HandleChangeNotify is the only path that re-matches locally
+				// (the sync stream is already server-matched); a non-matching
+				// pattern must not enqueue anything for an unrelated service.
+				holder.HandleChangeNotify(key, constant.FUZZY_WATCH_CHANGED_TYPE_ADD_SERVICE)
+				time.Sleep(50 * time.Millisecond)
+				assert.Equal(t, 0, sink.len())
+				return
+			}
+
+			// Server-matched initial sync is applied verbatim, then an
+			// incremental DELETE for the same service must reach the watcher
+			// instead of being dropped as non-matching.
+			holder.HandleSync(pattern, constant.FUZZY_WATCH_INIT_NOTIFY,
+				[]rpc_request.NamingFuzzyWatchSyncContext{{ServiceKey: key,
+					ChangedType: constant.FUZZY_WATCH_CHANGED_TYPE_ADD_SERVICE}}, 1, 1)
+			waitForEvents(t, sink, 1)
+
+			holder.HandleChangeNotify(key, constant.FUZZY_WATCH_CHANGED_TYPE_DELETE_SERVICE)
+			waitForEvents(t, sink, 2)
+			events := sink.snapshot()
+			assert.Equal(t, constant.FUZZY_WATCH_CHANGED_TYPE_ADD_SERVICE, events[0].ChangedType)
+			assert.Equal(t, constant.FUZZY_WATCH_CHANGED_TYPE_DELETE_SERVICE, events[1].ChangedType)
+			assert.Equal(t, tc.service, events[1].ServiceName)
+		})
+	}
+}
