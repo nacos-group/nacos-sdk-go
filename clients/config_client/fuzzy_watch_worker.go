@@ -143,6 +143,18 @@ func (h *ConfigFuzzyWatchHolder) executeSync() {
 			h.notifyOverLimit(ctx, pattern, err)
 		default:
 			logger.Warnf("config fuzzy watch pattern:%s %s failed, will retry: %v", pattern, watchType, err)
+			// The send was never acknowledged, so the pattern must stop
+			// taking the consistent fast path: an established watch whose
+			// periodic full sync fails would otherwise skip every retry
+			// until the next allSyncInterval, delaying recovery from missed
+			// pushes by minutes. Epoch-guarded so a stale failure cannot
+			// clobber newer lifecycle state (a concurrent cancel/reconnect
+			// bumped the epoch and owns the next send).
+			ctx.mu.Lock()
+			if ctx.epoch == epoch {
+				ctx.consistentWithServer = false
+			}
+			ctx.mu.Unlock()
 			// Java parity: brief in-loop backoff, then ring to retry. Blocking
 			// the worker briefly is acceptable at this cadence and keeps a
 			// single sender.

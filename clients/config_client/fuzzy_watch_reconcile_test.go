@@ -363,3 +363,91 @@ func TestHandleSyncSkipsConfigChangedAndUnknownPatternAndMalformedKey(t *testing
 func contextWithShortTimeout() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), 30*time.Millisecond)
 }
+
+// TestMultiWildcardPatternMatchesLikeServer pins the Java FuzzyGroupKeyPattern
+// semantics for patterns containing more than one '*': the server accepts
+// "app**" / "*ap*p*" / "***" and evaluates them by removing EVERY '*'
+// (pattern.replace(ALL_PATTERN, "")). Reproduces the review-round finding where
+// the local matcher stripped a single '*' and therefore rejected pushes for
+// keys the initial sync had accepted.
+func TestMultiWildcardPatternMatchesLikeServer(t *testing.T) {
+	for _, tc := range []struct {
+		dataIdPattern string
+		dataId        string
+		matches       bool
+	}{
+		{"app**", "app.yaml", true},  // prefix "app*" -> placeholder "app"
+		{"**app", "myapp", true},     // suffix "*app" -> placeholder "app"
+		{"*ap*p*", "app.yaml", true}, // contains "*ap*p*" -> placeholder "app"
+		{"***", "app.yaml", true},    // placeholder "" contains-matches everything
+		{"zzz**", "app.yaml", false}, // placeholder "zzz" does not prefix-match app.yaml
+	} {
+		t.Run(tc.dataIdPattern, func(t *testing.T) {
+			h, _ := newReconcileHolder(t)
+			sink := &eventSink{}
+			_, err := h.RegisterWatcher(&vo.ConfigFuzzyWatchParam{DataIdPattern: tc.dataIdPattern,
+				Group: "DEFAULT_GROUP", OnChange: sink.cb})
+			require.NoError(t, err)
+			pattern := BuildConfigFuzzyWatchPattern("public", tc.dataIdPattern, "DEFAULT_GROUP")
+
+			if !tc.matches {
+				// HandleChangeNotify is the only path that re-matches locally
+				// (the sync stream is already server-matched); a non-matching
+				// pattern must not enqueue anything for an unrelated key.
+				h.HandleChangeNotify(dispatchKey(tc.dataId), constant.CONFIG_FUZZY_WATCH_CHANGED_TYPE_ADD_CONFIG)
+				time.Sleep(50 * time.Millisecond)
+				assert.Empty(t, sink.snapshot())
+				return
+			}
+
+			// Server-matched initial sync is applied verbatim, then an
+			// incremental DELETE for the same key must reach the watcher
+			// instead of being dropped as non-matching.
+			h.HandleSync(pattern, constant.FUZZY_WATCH_INIT_NOTIFY,
+				[]rpc_request.ConfigFuzzyWatchSyncContext{{GroupKey: dispatchKey(tc.dataId),
+					ChangedType: constant.CONFIG_FUZZY_WATCH_CHANGED_TYPE_ADD_CONFIG}}, 1, 1)
+			require.ElementsMatch(t, []string{dispatchKey(tc.dataId)}, h.ReceivedGroupKeys(pattern))
+
+			h.HandleChangeNotify(dispatchKey(tc.dataId), constant.CONFIG_FUZZY_WATCH_CHANGED_TYPE_DELETE_CONFIG)
+			waitFor(t, func() bool { return len(sink.snapshot()) == 2 })
+			evs := sink.snapshot()
+			assert.Equal(t, constant.CONFIG_FUZZY_WATCH_CHANGED_TYPE_ADD_CONFIG, evs[0].ChangedType)
+			assert.Equal(t, constant.CONFIG_FUZZY_WATCH_CHANGED_TYPE_DELETE_CONFIG, evs[1].ChangedType)
+			assert.Equal(t, tc.dataId, evs[1].DataId)
+			assert.Empty(t, h.ReceivedGroupKeys(pattern))
+		})
+	}
+}
+
+// TestPeriodicFullSyncFailureRetriesOnBell reproduces the review-round finding
+// where a failed periodic full sync left the pattern "consistent" and advanced
+// lastAllSync, so the retry bell led to a fast-path pass that sent nothing and
+// recovery waited out another full allSyncInterval.
+func TestPeriodicFullSyncFailureRetriesOnBell(t *testing.T) {
+	h, req := newReconcileHolder(t)
+	sink := &eventSink{}
+	ctx, _ := registerDispatch(t, h, sink.cb)
+
+	clock := time.Unix(2000, 0)
+	h.now = func() time.Time { return clock }
+
+	h.executeSync() // initial WATCH succeeds
+	require.Len(t, req.requests(), 1)
+	require.True(t, consistent(ctx))
+	<-h.bell // drain RegisterWatcher's ring so the retry bell is observable
+
+	clock = clock.Add(h.allSyncInterval)
+	req.results = []error{errors.New("transient transport failure")}
+	h.executeSync() // periodic full sync fails
+	require.Len(t, req.requests(), 2)
+	assert.False(t, consistent(ctx), "a failed full sync must leave the pattern inconsistent so the retry is not fast-pathed away")
+	select {
+	case <-h.bell:
+	default:
+		t.Fatal("failed periodic full sync must ring the bell for a retry")
+	}
+
+	h.executeSync() // the pass the retry bell would trigger
+	assert.Len(t, req.requests(), 3, "retry pass must re-send the WATCH instead of taking the consistent fast path")
+	assert.True(t, consistent(ctx))
+}

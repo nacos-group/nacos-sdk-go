@@ -575,18 +575,29 @@ func matchPattern(pattern, namespace, group, dataId string) bool {
 // itemMatch mirrors com.alibaba.nacos.common.utils.FuzzyGroupKeyPattern.itemMatched
 // (exact, "*", prefix "x*", suffix "*x", contains "*x*"). "*x*" must be tested
 // before the prefix/suffix cases since it also satisfies both.
-// https://github.com/alibaba/nacos/blob/develop/common/src/main/java/com/alibaba/nacos/common/utils/FuzzyGroupKeyPattern.java
+//
+// The placeholder text is produced by removing EVERY '*' (Java's
+// pattern.replace(ALL_PATTERN, "")), not just the one at the edge: the server
+// accepts patterns such as "app**" or "*ap*p*" and evaluates them as
+// "app"/"app". Stripping a single '*' instead would make the local matcher
+// reject pushes for keys the server accepted, leaving the matched set stale
+// until the next full diff sync.
+// https://github.com/alibaba/nacos/blob/3.2.3/common/src/main/java/com/alibaba/nacos/common/utils/FuzzyGroupKeyPattern.java
 func itemMatch(pattern, value string) bool {
+	if !strings.Contains(pattern, "*") {
+		return pattern == value
+	}
+	pure := strings.ReplaceAll(pattern, "*", "")
 	switch {
 	case pattern == "*":
 		return true
-	case strings.HasPrefix(pattern, "*") && strings.HasSuffix(pattern, "*") && len(pattern) >= 2:
-		return strings.Contains(value, pattern[1:len(pattern)-1])
+	case strings.HasPrefix(pattern, "*") && strings.HasSuffix(pattern, "*"):
+		return strings.Contains(value, pure)
 	case strings.HasPrefix(pattern, "*"):
-		return strings.HasSuffix(value, pattern[1:])
+		return strings.HasSuffix(value, pure)
 	case strings.HasSuffix(pattern, "*"):
-		return strings.HasPrefix(value, pattern[:len(pattern)-1])
+		return strings.HasPrefix(value, pure)
 	default:
-		return pattern == value
+		return false
 	}
 }
