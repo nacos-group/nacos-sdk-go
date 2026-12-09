@@ -537,3 +537,51 @@ func TestCancelGateRequiresNonEmptyEntriesCheck(t *testing.T) {
 	assert.Equal(t, constant.FUZZY_WATCH_TYPE_WATCH, call.watchType,
 		"discard alone must not trigger CANCEL_WATCH while entries is non-empty")
 }
+
+// TestPeriodicFullSyncFailureRetriesOnBell reproduces the review finding where
+// a failed periodic full sync left the pattern "consistent" and advanced
+// lastAllSync, so the retry bell led to a fast-path pass that sent nothing and
+// recovery waited out another full allSyncInterval.
+func TestPeriodicFullSyncFailureRetriesOnBell(t *testing.T) {
+	r := newFakeRequester()
+	clock := &fakeClock{now: time.Unix(2000, 0)}
+	h := NewFuzzyWatchServiceListHolder("public")
+	h.failureBackoff = time.Millisecond
+	h.now = clock.Now
+	h.SetRequester(r)
+	// no Start(): drive executeSync manually so the retry pass is deterministic
+
+	_, err := h.RegisterWatcher("public>>g>>svc*", func(model.FuzzyWatchChangeEvent) {}, nil)
+	require.NoError(t, err)
+	<-h.bell // drain RegisterWatcher's ring so the retry bell is observable
+
+	h.executeSync() // initial WATCH succeeds
+	first := mustWatchCall(t, r)
+	ctx, ok := h.get(first.pattern)
+	require.True(t, ok)
+	ctx.mu.Lock()
+	consistent := ctx.consistentWithServer
+	ctx.mu.Unlock()
+	require.True(t, consistent)
+
+	clock.Advance(h.allSyncInterval)
+	r.mu.Lock()
+	r.script = []error{errors.New("transient transport failure")}
+	r.mu.Unlock()
+	h.executeSync() // periodic full sync fails
+	second := mustWatchCall(t, r)
+	assert.Equal(t, first.pattern, second.pattern)
+	ctx.mu.Lock()
+	consistent = ctx.consistentWithServer
+	ctx.mu.Unlock()
+	assert.False(t, consistent, "a failed full sync must leave the pattern inconsistent so the retry is not fast-pathed away")
+	select {
+	case <-h.bell:
+	default:
+		t.Fatal("failed periodic full sync must ring the bell for a retry")
+	}
+
+	h.executeSync() // the pass the retry bell would trigger
+	third := mustWatchCall(t, r)
+	assert.Equal(t, first.pattern, third.pattern, "retry pass must re-send the WATCH instead of taking the consistent fast path")
+}
