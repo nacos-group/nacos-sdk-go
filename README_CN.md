@@ -9,15 +9,24 @@
 Nacos-sdk-go是Nacos的Go语言客户端，它实现了服务发现和动态配置的功能
 
 ## 使用限制
-支持Go>=v1.15版本
+支持 Go 1.22 及以上版本
 
-支持Nacos>2.x版本
+支持 Nacos 服务端 2.x 与 3.x（gRPC 协议）
 
 ## 安装
 使用`go get`安装SDK：
 ```sh
-$ go get -u github.com/nacos-group/nacos-sdk-go/v2
+$ go get -u github.com/nacos-group/nacos-sdk-go/v3
 ```
+
+v2 分支（`github.com/nacos-group/nacos-sdk-go/v2`）将继续提供安全修复。
+
+## v3 新特性
+
+- **nacos-sdk-proto 消息类型** — 请求/响应/服务端推送消息由共享 proto 定义生成，替代手写结构体。
+- **FuzzyWatch** — 按模式监听服务或配置的**集合**变化，返回用于取消的 handle（见下）。
+- **关键可靠性路径重建** — gRPC 连接状态机、鉴权 token 刷新、naming redo/注册、config 监听生命周期。详见 [v3 roadmap](https://github.com/nacos-group/nacos-sdk-go/issues/879)。
+- **导出的 sentinel error** — 可用 `errors.Is` 判断客户端已关闭、服务端不支持等情况。
 ## 快速使用
 * ClientConfig
 
@@ -362,10 +371,35 @@ configPage,err := configClient.SearchConfig(vo.SearchConfigParam{
     PageSize: 10,
 })
 ```
+### FuzzyWatch
+
+`FuzzyWatch` 监听**集合**维度的变化：服务/配置开始匹配模式时触发 `ADD_*`，不再匹配时触发 `DELETE_*`。已匹配对象的**内部变化**不属于 fuzzy 事件——实例变化请用 `Subscribe`，配置内容变化请用 `ListenConfig`。返回的 handle 将取消范围限定在这次注册。
+
+```go
+handle, err := namingClient.FuzzyWatch(&vo.FuzzyWatchParam{
+	ServiceNamePattern: "order*", // 精确 / "*" / "前缀*" / "*后缀" / "*包含*"
+	GroupNamePattern:   "DEFAULT_GROUP",
+	WatchCallback: func(event model.FuzzyWatchChangeEvent) {
+		fmt.Printf("%s %s/%s\n", event.ChangedType, event.GroupName, event.ServiceName)
+	},
+})
+if err != nil {
+	// Nacos 2.x 上可用 errors.Is(err, naming_client.ErrFuzzyWatchNotSupported) 判断。
+}
+defer handle.Cancel()
+
+// 阻塞到首次同步完成后返回当前匹配结果。
+keys, err := handle.MatchedServiceKeys(ctx)
+```
+
+config 侧对称：`configClient.FuzzyWatchConfig(&vo.ConfigFuzzyWatchParam{...})` 返回 `*ConfigFuzzyWatchHandle`，提供 `MatchedGroupKeys(ctx)`。完整示例见 [example/fuzzy-watch-naming](./example/fuzzy-watch-naming) 与 [example/fuzzy-watch-config](./example/fuzzy-watch-config)。
+
 ## 例子
 我们能从示例中学习如何使用Nacos go客户端
 * [动态配置示例](./example/config)
 * [服务发现示例](./example/service)
+* [FuzzyWatch 服务发现示例](./example/fuzzy-watch-naming)
+* [FuzzyWatch 动态配置示例](./example/fuzzy-watch-config)
 
 ## 文档
 Nacos open-api相关信息可以查看文档 [Nacos open-api wepsite](https://nacos.io/en-us/docs/open-api.html).
