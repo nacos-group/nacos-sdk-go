@@ -69,6 +69,13 @@ NACOS_INTEGRATION_TEST=1 NACOS_SERVER_PORT=8858 \
 
 Always pass `-count=1` when comparing runs across server versions — Go test caching otherwise reports `(cached)` and produces false green results.
 
+Restart-based coverage needs the container name: `TestIntegrationReconnect`, `TestIntegrationConfigListenSurvivesRestart`, and the redo-replay assertion inside `TestIntegrationNamingBatchLifecycle` **skip (and still report success)** unless `NACOS_CONTAINER_NAME` names the server's container, because they restart it. For a Docker-managed server:
+
+```bash
+NACOS_INTEGRATION_TEST=1 NACOS_SERVER_PORT=8848 NACOS_CONTAINER_NAME=nacos3 \
+  go test -race -count=1 -tags=integration ./... -run TestIntegration -timeout 360s
+```
+
 ## Code Style
 
 - Follow standard Go style; `gofmt -s` and `goimports` are enforced.

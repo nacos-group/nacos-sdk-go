@@ -385,6 +385,8 @@ handle, err := namingClient.FuzzyWatch(&vo.FuzzyWatchParam{
 })
 if err != nil {
 	// Nacos 2.x 上可用 errors.Is(err, naming_client.ErrFuzzyWatchNotSupported) 判断。
+	// 注册失败时 handle 为 nil，切勿继续使用。
+	return
 }
 defer handle.Cancel()
 

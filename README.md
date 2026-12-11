@@ -402,6 +402,8 @@ handle, err := namingClient.FuzzyWatch(&vo.FuzzyWatchParam{
 })
 if err != nil {
 	// errors.Is(err, naming_client.ErrFuzzyWatchNotSupported) on Nacos 2.x.
+	// Never use the handle after a failed registration: it is nil.
+	return
 }
 defer handle.Cancel()
 
