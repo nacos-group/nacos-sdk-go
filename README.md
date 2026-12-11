@@ -10,17 +10,26 @@ Nacos-sdk-go for Go client allows you to access Nacos service,it supports servic
 
 ## Requirements
 
-Supported Go version over 1.15
+Supported Go version: 1.22 or later.
 
-Supported Nacos version over 2.x
+Supported Nacos server versions: 2.x and 3.x (gRPC).
 
 ## Installation
 
 Use `go get` to install SDK：
 
 ```sh
-$ go get -u github.com/nacos-group/nacos-sdk-go/v2
+$ go get -u github.com/nacos-group/nacos-sdk-go/v3
 ```
+
+The v2 line (`github.com/nacos-group/nacos-sdk-go/v2`) continues to receive security fixes.
+
+## What's new in v3
+
+- **nacos-sdk-proto message types** — request/response/server-push messages are generated from the shared proto definitions instead of hand-written structs.
+- **FuzzyWatch** — watch the *set* of services or configs matching a pattern, with a scoped handle for cancellation (see below).
+- **Rebuilt reliability-critical paths** — gRPC connection state machine, auth token refresh, naming redo/registration and the config listen lifecycle. See the [v3 roadmap](https://github.com/nacos-group/nacos-sdk-go/issues/879).
+- **Exported sentinel errors** — `errors.Is` works for closed-client and not-supported cases.
 
 ## Quick Examples
 
@@ -379,12 +388,39 @@ configPage, err := configClient.SearchConfig(vo.SearchConfigParam{
 	})
 ```
 
+### FuzzyWatch
+
+`FuzzyWatch` reports changes to the *set* of resources matching a pattern: an event fires when a service/config starts matching (`ADD_*`) or stops matching (`DELETE_*`). Changes *within* an already-matched item are not fuzzy events — use `Subscribe` for instance changes and `ListenConfig` for config content changes. The returned handle scopes cancellation to that registration.
+
+```go
+handle, err := namingClient.FuzzyWatch(&vo.FuzzyWatchParam{
+	ServiceNamePattern: "order*", // exact / "*" / "prefix*" / "*suffix" / "*contains*"
+	GroupNamePattern:   "DEFAULT_GROUP",
+	WatchCallback: func(event model.FuzzyWatchChangeEvent) {
+		fmt.Printf("%s %s/%s\n", event.ChangedType, event.GroupName, event.ServiceName)
+	},
+})
+if err != nil {
+	// errors.Is(err, naming_client.ErrFuzzyWatchNotSupported) on Nacos 2.x.
+	// Never use the handle after a failed registration: it is nil.
+	return
+}
+defer handle.Cancel()
+
+// Blocks until the initial sync finishes, then returns what currently matches.
+keys, err := handle.MatchedServiceKeys(ctx)
+```
+
+The config side is symmetric: `configClient.FuzzyWatchConfig(&vo.ConfigFuzzyWatchParam{...})` returns a `*ConfigFuzzyWatchHandle` with `MatchedGroupKeys(ctx)`. See [example/fuzzy-watch-naming](./example/fuzzy-watch-naming) and [example/fuzzy-watch-config](./example/fuzzy-watch-config).
+
 ## Example
 
 We can run example to learn how to use nacos go client.
 
 * [Config Example](./example/config)
 * [Naming Example](./example/service)
+* [FuzzyWatch Naming Example](./example/fuzzy-watch-naming)
+* [FuzzyWatch Config Example](./example/fuzzy-watch-config)
 
 ## Documentation
 
